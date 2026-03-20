@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.env
+.env.local
+*.log
+.DS_Store
+coverage/
+
+# Expo
+mobile/.expo/
+mobile/ios/
+mobile/android/
+mobile/web-build/
+
+# TypeScript
+*.tsbuildinfo
