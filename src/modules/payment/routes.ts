@@ -8,15 +8,15 @@ import { ApiError } from '../../lib/errors.js';
 
 const router = Router();
 
-// ── POST /api/v1/payments/create-intent ─────────────────────
+// -- POST /api/v1/payments/create-intent
 // Creates a Stripe PaymentIntent for a booking
 
 router.post('/create-intent', requireAuth, async (req, res, next) => {
   try {
+    if (!stripe) throw ApiError.badRequest('Stripe is not configured. Add STRIPE_SECRET_KEY to enable payments.');
     const { user } = req as AuthenticatedRequest;
     const body = z.object({ booking_id: z.number() }).parse(req.body);
 
-    // Get booking
     const { data: booking, error } = await supabaseAdmin
       .from('bookings')
       .select('id, total_amount, currency, status, event_id')
@@ -27,7 +27,6 @@ router.post('/create-intent', requireAuth, async (req, res, next) => {
     if (error || !booking) throw ApiError.notFound('Booking');
     if (booking.status !== 'pending') throw ApiError.badRequest('Booking is not in pending state');
 
-    // Check for existing payment
     const { data: existingPayment } = await supabaseAdmin
       .from('payments')
       .select('stripe_payment_intent')
@@ -36,7 +35,6 @@ router.post('/create-intent', requireAuth, async (req, res, next) => {
       .single();
 
     if (existingPayment?.stripe_payment_intent) {
-      // Retrieve existing intent
       const existingIntent = await stripe.paymentIntents.retrieve(
         existingPayment.stripe_payment_intent
       );
@@ -48,7 +46,6 @@ router.post('/create-intent', requireAuth, async (req, res, next) => {
       });
     }
 
-    // Get or create Stripe customer
     let stripeCustomerId: string;
     const customers = await stripe.customers.list({ email: user.email, limit: 1 });
 
@@ -62,7 +59,6 @@ router.post('/create-intent', requireAuth, async (req, res, next) => {
       stripeCustomerId = customer.id;
     }
 
-    // Create PaymentIntent
     const amountInCents = Math.round(Number(booking.total_amount) * 100);
 
     const paymentIntent = await stripe.paymentIntents.create({
@@ -77,7 +73,6 @@ router.post('/create-intent', requireAuth, async (req, res, next) => {
       automatic_payment_methods: { enabled: true },
     });
 
-    // Store payment record
     await supabaseAdmin.from('payments').insert({
       booking_id: booking.id,
       user_id: user.id,
@@ -100,11 +95,11 @@ router.post('/create-intent', requireAuth, async (req, res, next) => {
   }
 });
 
-// ── POST /api/v1/payments/webhook ───────────────────────────
-// Stripe webhook — receives raw body (no JSON parsing)
+// -- POST /api/v1/payments/webhook
 
 router.post('/webhook', raw({ type: 'application/json' }), async (req, res, next) => {
   try {
+    if (!stripe) throw ApiError.badRequest('Stripe is not configured');
     const sig = req.headers['stripe-signature'] as string;
     if (!sig) throw ApiError.badRequest('Missing Stripe signature');
 
@@ -119,54 +114,19 @@ router.post('/webhook', raw({ type: 'application/json' }), async (req, res, next
       case 'payment_intent.succeeded': {
         const intent = event.data.object;
         const bookingId = Number(intent.metadata.booking_id);
-
-        // Update payment status
-        await supabaseAdmin
-          .from('payments')
-          .update({
-            status: 'succeeded',
-            receipt_url: (intent as any).latest_charge?.receipt_url || null,
-          })
-          .eq('stripe_payment_intent', intent.id);
-
-        // Confirm booking
-        await supabaseAdmin
-          .from('bookings')
-          .update({ status: 'confirmed' })
-          .eq('id', bookingId);
-
+        await supabaseAdmin.from('payments').update({ status: 'succeeded', receipt_url: (intent as any).latest_charge?.receipt_url || null }).eq('stripe_payment_intent', intent.id);
+        await supabaseAdmin.from('bookings').update({ status: 'confirmed' }).eq('id', bookingId);
         break;
       }
-
       case 'payment_intent.payment_failed': {
         const intent = event.data.object;
         const bookingId = Number(intent.metadata.booking_id);
-
-        // Update payment status
-        await supabaseAdmin
-          .from('payments')
-          .update({ status: 'failed' })
-          .eq('stripe_payment_intent', intent.id);
-
-        // Get booking to restore seats
-        const { data: booking } = await supabaseAdmin
-          .from('bookings')
-          .select('event_id, seat_count')
-          .eq('id', bookingId)
-          .single();
-
+        await supabaseAdmin.from('payments').update({ status: 'failed' }).eq('stripe_payment_intent', intent.id);
+        const { data: booking } = await supabaseAdmin.from('bookings').select('event_id, seat_count').eq('id', bookingId).single();
         if (booking) {
-          await supabaseAdmin
-            .from('bookings')
-            .update({ status: 'cancelled' })
-            .eq('id', bookingId);
-
-          await supabaseAdmin.rpc('increment_seats', {
-            p_event_id: booking.event_id,
-            p_count: booking.seat_count,
-          });
+          await supabaseAdmin.from('bookings').update({ status: 'cancelled' }).eq('id', bookingId);
+          await supabaseAdmin.rpc('increment_seats', { p_event_id: booking.event_id, p_count: booking.seat_count });
         }
-
         break;
       }
     }
@@ -177,20 +137,13 @@ router.post('/webhook', raw({ type: 'application/json' }), async (req, res, next
   }
 });
 
-// ── GET /api/v1/payments/me ─────────────────────────────────
+// -- GET /api/v1/payments/me
 
 router.get('/me', requireAuth, async (req, res, next) => {
   try {
     const { user } = req as AuthenticatedRequest;
-
-    const { data, error } = await supabaseAdmin
-      .from('payments')
-      .select('id, amount, currency, status, receipt_url, created_at, bookings ( id, events ( title, event_date ) )')
-      .eq('user_id', user.id)
-      .order('created_at', { ascending: false });
-
+    const { data, error } = await supabaseAdmin.from('payments').select('id, amount, currency, status, receipt_url, created_at, bookings ( id, events ( title, event_date ) )').eq('user_id', user.id).order('created_at', { ascending: false });
     if (error) throw ApiError.badRequest(error.message);
-
     res.json({ data: data || [] });
   } catch (err) {
     next(err);
